@@ -67,13 +67,18 @@ export interface Updater {
    * `downloadUpdate()`, for example on a metered network. Setting it saves it for the next launches. Defaults to true.
    */
   autoDownload: boolean
-  /** The channel that the app follows. Setting it saves it for the next launches. */
+  /**
+   * Stops the running download and leaves the update `available` for `downloadUpdate()`. Does nothing when no download
+   * runs.
+   */
+  cancelDownload: () => Promise<UpdaterStatus>
+  /** The channel that the app follows. Setting it saves it for the next launches and stops any running download. */
   channel: string
   /** Checks now, also when a failed download waits for its retry time. Automatic checks run without it. */
   checkForUpdates: () => Promise<UpdaterStatus>
   /**
    * Cohorts of this install, for example `['qa']`. A channel file with cohorts serves only those cohorts. Setting it
-   * saves it for the next launches. Cohorts filter releases. They do not control access.
+   * saves it for the next launches and stops any running download. Cohorts filter releases. They do not control access.
    */
   cohorts: readonly string[]
   /**

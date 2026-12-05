@@ -104,7 +104,7 @@ The update state machine of one install. The host injects the network, file syst
 
 | Export | Purpose |
 | --- | --- |
-| `UpdateClient` | `check({ force })`, `checkInstaller()`, `stage(available, { onProgress })`, `boot({ readOnly })`, `markHealthy(selection)`, `activateInPlace(releaseId)`, `rollback(releaseId, reason)`, `dismissRollback()`, `storedBundle(releaseId)`, `bundleDir(releaseId)`, `collectGarbage()`, `state()`. |
+| `UpdateClient` | `check({ force })`, `checkInstaller()`, `stage(available, { onProgress, signal })`, `boot({ readOnly })`, `markHealthy(selection)`, `activateInPlace(releaseId)`, `rollback(releaseId, reason)`, `dismissRollback()`, `storedBundle(releaseId)`, `bundleDir(releaseId)`, `collectGarbage()`, `state()`. |
 | `requirementOf(running, next)` | What a change needs: `none`, `reload`, or `restart`. |
 | `defineLocator(locate)`, `createTreeLocator(feedUrl)` | Types a locator callback, and the locator of the default layout. Types: `Locator`, `FileRef`, `FileLocation`. |
 | Types: `UpdateClientOptions`, `CheckResult`, `CheckOptions`, `UpToDateDetail`, `InstalledApp`, `InstallerCheckResult`, `StageResult`, `StageProgress`, `BootSelection`, `InstallerBundle`, `UpdateFileSystem`, `Fetch`, `ClientState`, `BundleRef`, `RollbackReason` | Data. |
@@ -126,7 +126,7 @@ Internal: the object store and the state file.
 | `/config` | `defineConfig(config)` for `ergo.config.ts`, and, from `@ergosphere-it/publish`, the release stores for its `store`: `createReleaseStore`, `createFileTreeStore`, and `ChannelConflictError`, with their types. |
 | `/storage/s3` | `createS3Store(options)`: a release store with the default layout on S3, or on a service with the same API, such as R2. `createS3Storage(options)`: the storage of files under it, for `createFileTreeStore`. They go through `s3mini`, and check the credentials at the first read or write. |
 | `/vite/main`, `/vite/preload`, `/vite/renderer` | One electron-vite plugin each, as the default export. Options: `outDir` and `root` for all, `entry` for main and preload, and `launcher` for main. The main and preload plugins keep every entry of the electron-vite config. The main plugin reads `ergo.config.ts`, and the renderer plugin keeps every HTML entry and writes `out/bundle.json`. |
-| `/main` | `activeBundle` with `preload`, `preloadOf(name)`, and `pageUrl({ page, hash, query })`, and `updater` with `status`, `onStatus()`, `checkForUpdates()`, `downloadUpdate()`, `applyUpdate()`, `dismissRollback()`, `markBundleHealthy()`, `delayHealthCheck()`, `autoDownload`, `channel`, `cohorts`, `onBundleChange()`, and `onEvent()`. Types: `ActiveBundle`, `Updater`, `LoadOptions`, `LauncherEvent`, and the status types. |
+| `/main` | `activeBundle` with `preload`, `preloadOf(name)`, and `pageUrl({ page, hash, query })`, and `updater` with `status`, `onStatus()`, `checkForUpdates()`, `downloadUpdate()`, `cancelDownload()`, `applyUpdate()`, `dismissRollback()`, `markBundleHealthy()`, `delayHealthCheck()`, `autoDownload`, `channel`, `cohorts`, `onBundleChange()`, and `onEvent()`. Types: `ActiveBundle`, `Updater`, `LoadOptions`, `LauncherEvent`, and the status types. |
 | `/types` | The status types only, for pages and preload scripts. It has no code. |
 | `/release` | `bundleReleaseFromBuild(options)`, `installerReleaseFromBuild(options)`, `readBuildInfo(outDir)` |
 | `/launcher` | `startLauncher(options)`, `defineLocator(locate)`, and `createTreeLocator(feedUrl)`, for a custom launcher. Types: `LauncherOptions`, `LauncherConfig`, `Locator`, `LauncherFileRef`, `FileLocation`, `Installer`, `InstallerFile`, `ElectronUpdaterInstaller`, `SparkleInstaller`, `InstallerProgress`. |
@@ -159,13 +159,14 @@ The bundle that runs now. A page-only update changes it without a restart, so re
 | `status`, `onStatus(listener)` | The status for an update notice. `onStatus` calls the listener at once and on every change. |
 | `checkForUpdates()` | Checks now, also when a failed download waits for its retry time. Automatic checks run without it. |
 | `downloadUpdate()` | Downloads the `available` update. It does nothing when no update is available. |
+| `cancelDownload()` | Stops the running download and leaves the update `available` for `downloadUpdate()`. Does nothing when no download runs. |
 | `applyUpdate()` | Applies the ready update: a reload, a restart, or an install. Rejects when no update is ready. |
 | `dismissRollback()` | Forgets the rollback notice. |
 | `markBundleHealthy()` | Records that the bundle works. A new bundle that does not call it in time is rolled back. |
 | `delayHealthCheck(seconds)` | Adds time to the running health check, up to five minutes in all. |
 | `autoDownload` | Whether a check downloads the update that it finds. Defaults to true. When it is false, the status is `available` until `downloadUpdate()`. Setting it saves it for the next launches. |
-| `channel` | The channel that the app follows. Setting it saves it for the next launches. |
-| `cohorts` | The cohorts of this install, for example `['qa']`. Setting it saves it for the next launches. |
+| `channel` | The channel that the app follows. Setting it saves it for the next launches and stops any running download. |
+| `cohorts` | The cohorts of this install, for example `['qa']`. Setting it saves it for the next launches and stops any running download. |
 | `onBundleChange(listener)` | Calls the listener after a page-only update or a rollback in place switched the bundle. |
 | `onEvent(listener)` | Launcher events for logs: boots, health reports, reloads, restarts, rollbacks, installs, and statuses. |
 

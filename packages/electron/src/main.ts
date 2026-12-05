@@ -49,6 +49,7 @@ export const updater: Updater = {
   set autoDownload(autoDownload) {
     runtime().updater.autoDownload = autoDownload
   },
+  cancelDownload: () => runtime().updater.cancelDownload(),
   get channel() {
     return runtime().updater.channel
   },
