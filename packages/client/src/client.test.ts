@@ -552,6 +552,57 @@ describe('updateClient downloads', () => {
     expect(progress.at(-1)).toBe(1)
     expect(await readFile(join(root, 'updates', 'bundles', '11', 'renderer', 'chunk-3.js'), 'utf8')).toBe('chunk 3 '.repeat(500))
   })
+
+  it('cancels a download on abort without backoff, and resumes partial bytes later', async () => {
+    const payload = 'chunk-data-'.repeat(400)
+    await server.publishBundle(11, { ...installerFiles, web: { ...installerFiles.web, 'renderer/large.js': payload } })
+    await server.publishChannel(11)
+
+    const controller = new AbortController()
+    let sawRangeHeader = false
+    server.intercept = async (path, init) => {
+      if (!path.startsWith('/objects/'))
+        return undefined
+      if (init?.headers?.Range)
+        sawRangeHeader = true
+      if (controller.signal.aborted)
+        return undefined
+
+      // Send the first half, then wait for the caller to cancel.
+      const half = new TextEncoder().encode(payload.slice(0, 1000))
+      const body = new ReadableStream<Uint8Array>({
+        start(stream) {
+          stream.enqueue(half)
+          init?.signal?.addEventListener('abort', () => stream.error(init.signal!.reason), { once: true })
+        },
+      })
+
+      return new Response(body, { status: 200 })
+    }
+
+    const client = await createClient()
+    const checked = await client.check()
+    if (checked.status !== 'available')
+      throw new Error('expected an available bundle')
+
+    const staged = await client.stage(checked, {
+      onProgress: ({ downloadedBytes }) => {
+        if (downloadedBytes >= 1000)
+          controller.abort()
+      },
+      signal: controller.signal,
+    })
+
+    expect(staged).toEqual({ status: 'canceled' })
+    expect((await client.state()).staged).toBeUndefined()
+    // Canceling never records a failure backoff, so an immediate check still finds the bundle available.
+    expect(await client.check()).toMatchObject({ status: 'available' })
+
+    const resumed = await client.stage(checked)
+    expect(resumed).toMatchObject({ releaseId: 11, status: 'staged' })
+    expect(sawRangeHeader).toBe(true)
+    expect(await readFile(join(root, 'updates', 'bundles', '11', 'renderer', 'large.js'), 'utf8')).toBe(payload)
+  })
 })
 
 describe('updateClient installer check', () => {

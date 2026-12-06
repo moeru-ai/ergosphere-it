@@ -9,7 +9,7 @@ import type { InstallerFormat, InstallerPackageType } from '@ergosphere-it/proto
  */
 export interface ElectronUpdaterInstaller extends InstallerActions {
   /** Downloads the installer file and returns its path. It must not install it. */
-  download: (file: InstallerFile, onProgress: (progress: InstallerProgress) => void) => Promise<string>
+  download: (file: InstallerFile, onProgress: (progress: InstallerProgress) => void, signal?: AbortSignal) => Promise<string>
   format: 'electron-updater'
   /** On Linux, the package that the app came in. The launcher takes the installer file of the same package. */
   packageType?: InstallerPackageType
@@ -68,7 +68,7 @@ export interface SparkleAppcast {
 export interface SparkleInstaller extends InstallerActions {
   format: 'sparkle'
   /** Lets Sparkle download and apply the update of the appcast, without installing it. */
-  prepare: (appcast: SparkleAppcast, onProgress: (progress: InstallerProgress) => void) => Promise<{ version: string }>
+  prepare: (appcast: SparkleAppcast, onProgress: (progress: InstallerProgress) => void, signal?: AbortSignal) => Promise<{ version: string }>
 }
 
 /** What every installer does after its update is ready. */

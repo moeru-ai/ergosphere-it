@@ -99,11 +99,15 @@ class Launcher implements Runtime {
   readonly activeBundle: ActiveBundle
   readonly updater: Updater
 
+  private activeDownload: undefined | { client: UpdateClient, controller: AbortController }
   private readonly buildInfo: BuildInfo
   private readonly bundleChangeListeners = new Set<(bundle: BundleInfo) => void>()
   private readonly bundleRoot: string
+  /** A release whose download the user canceled in this session. Automatic checks keep it `available`. */
+  private canceledReleaseId: number | undefined
   /** The running check or download. Only one runs at a time. */
   private checking: Promise<UpdaterStatus> | undefined
+  private checkingClient: undefined | UpdateClient
   private client: undefined | UpdateClient
   private dataDir = ''
   private readonly disabled: DisabledReason | undefined
@@ -253,11 +257,34 @@ class Launcher implements Runtime {
     return this.updateInfo(manifest, requirement === 'restart' ? 'restart' : 'reload')
   }
 
+  private async cancelDownload(): Promise<UpdaterStatus> {
+    if (!this.activeDownload)
+      return this.status
+
+    this.activeDownload.controller.abort()
+    await this.checking
+
+    return this.status
+  }
+
   private async check(force: boolean): Promise<UpdaterStatus> {
     if (this.disabled || !this.client)
       return this.status
+    if (force)
+      this.canceledReleaseId = undefined
 
-    this.checking ??= this.runCheck(force).finally(() => {
+    // Wait for a check of an earlier channel, or a download that is canceling now, to settle before starting a new one.
+    while (this.checking && (this.checkingClient !== this.client || this.activeDownload?.controller.signal.aborted))
+      await this.checking
+
+    if (this.checking)
+      return this.checking
+
+    const client = this.client
+    this.checkingClient = client
+    this.checking = this.runCheck(client, force).finally(() => {
+      if (this.checkingClient === client)
+        this.checkingClient = undefined
       this.checking = undefined
     })
 
@@ -266,8 +293,12 @@ class Launcher implements Runtime {
 
   private async checkBundle(client: UpdateClient, force: boolean): Promise<void> {
     const result = await client.check({ force })
+    if (client !== this.client)
+      return
 
     const state = await client.state()
+    if (client !== this.client)
+      return
     if (!this.running.fromInstaller && state.withdrawn.includes(this.running.releaseId)) {
       // The next boot leaves the bundle and records why, so the app can tell the user after the restart.
       this.restart(this.running.releaseId, 'the running bundle is withdrawn')
@@ -345,6 +376,7 @@ class Launcher implements Runtime {
         if (autoDownload && launcher.offer)
           void launcher.download()
       },
+      cancelDownload: () => this.cancelDownload(),
       get channel() {
         return launcher.preferences.channel ?? launcher.options.channel
       },
@@ -398,8 +430,12 @@ class Launcher implements Runtime {
     if (!offer || !client)
       return this.status
 
+    this.canceledReleaseId = undefined
     this.offer = undefined
+    this.checkingClient = client
     this.checking = this.runDownload(client, offer).finally(() => {
+      if (this.checkingClient === client)
+        this.checkingClient = undefined
       this.checking = undefined
     })
 
@@ -433,7 +469,7 @@ class Launcher implements Runtime {
   private async handleCheckResult(client: UpdateClient, result: CheckResult): Promise<void> {
     switch (result.status) {
       case 'available':
-        if (this.updater.autoDownload)
+        if (this.shouldAutoDownload(result.manifest.releaseId))
           return this.stageBundle(client, result)
 
         this.offer = { available: result, kind: 'bundle' }
@@ -611,8 +647,7 @@ class Launcher implements Runtime {
       this.setStatus({ ...rolledBack, status: 'rolled-back' })
   }
 
-  private async runCheck(force: boolean): Promise<UpdaterStatus> {
-    const client = this.client!
+  private async runCheck(client: UpdateClient, force: boolean): Promise<UpdaterStatus> {
     // A notice that the user must see stays while the check runs.
     if (['available', 'download-failed', 'error', 'idle', 'manual-install-required', 'up-to-date', 'verification-failed'].includes(this.status.status))
       this.setStatus({ status: 'checking' })
@@ -622,12 +657,16 @@ class Launcher implements Runtime {
     try {
       if (this.installer) {
         const installer = await client.checkInstaller()
+        if (client !== this.client)
+          return this.status
         // Failures of an installer that the channel no longer offers are over.
         for (const releaseId of this.installerFailures.keys()) {
           if (installer.status !== 'available' || installer.manifest.releaseId !== releaseId)
             this.installerFailures.delete(releaseId)
         }
         await this.dropWithdrawnInstaller(client)
+        if (client !== this.client)
+          return this.status
         // A new installer comes first. It ships a newer bundle, so a bundle update before it is wasted.
         if (this.pendingInstaller) {
           this.setStatus({ status: 'ready', update: this.pendingInstaller.info })
@@ -637,8 +676,8 @@ class Launcher implements Runtime {
 
         const failure = installer.status === 'available' ? this.installerFailures.get(installer.manifest.releaseId) : undefined
         if (installer.status === 'available' && (!failure || force || Date.now() >= failure.retryAt)) {
-          if (this.updater.autoDownload) {
-            await this.stageInstaller(installer, this.installer)
+          if (this.shouldAutoDownload(installer.manifest.releaseId)) {
+            await this.stageInstaller(client, installer, this.installer)
           }
           else {
             this.offer = { available: installer, kind: 'installer' }
@@ -654,7 +693,8 @@ class Launcher implements Runtime {
       await this.checkBundle(client, force)
     }
     catch (error) {
-      this.setStatus({ error: classifyError(error), status: 'error' })
+      if (client === this.client)
+        this.setStatus({ error: classifyError(error), status: 'error' })
     }
 
     return this.status
@@ -663,12 +703,13 @@ class Launcher implements Runtime {
   private async runDownload(client: UpdateClient, offer: Offer): Promise<UpdaterStatus> {
     try {
       if (offer.kind === 'installer' && this.installer)
-        await this.stageInstaller(offer.available, this.installer)
+        await this.stageInstaller(client, offer.available, this.installer)
       else if (offer.kind === 'bundle')
         await this.stageBundle(client, offer.available)
     }
     catch (error) {
-      this.setStatus({ error: classifyError(error), status: 'error' })
+      if (client === this.client)
+        this.setStatus({ error: classifyError(error), status: 'error' })
     }
 
     return this.status
@@ -679,13 +720,15 @@ class Launcher implements Runtime {
     if (!this.dataDir)
       return
 
-    // A new channel or cohort list needs a new client. A staged bundle stays staged. An available update came from the
-    // old channel, so the next check finds what the new channel serves.
+    // A new channel or cohort list needs a new client. A staged bundle stays staged. An available or downloading update
+    // came from the old channel, so stop it and let the next check find what the new channel serves.
+    this.canceledReleaseId = undefined
     this.client = this.createClient()
-    if (this.offer) {
-      this.offer = undefined
+    this.offer = undefined
+    if (this.activeDownload)
+      this.activeDownload.controller.abort()
+    else if (this.status.status === 'available')
       this.setStatus({ status: 'idle' })
-    }
   }
 
   private scheduleChecks(): void {
@@ -700,13 +743,42 @@ class Launcher implements Runtime {
       listener(next)
   }
 
+  private shouldAutoDownload(releaseId: number): boolean {
+    return this.updater.autoDownload && this.canceledReleaseId !== releaseId
+  }
+
   private async stageBundle(client: UpdateClient, available: Extract<CheckResult, { status: 'available' }>): Promise<void> {
     const { manifest } = available
     const info = this.bundleInfo(manifest)
     const started = Date.now()
-    const staged = await client.stage(available, {
-      onProgress: ({ downloadedBytes, totalBytes }) => this.setStatus(downloadingStatus(info, started, downloadedBytes, totalBytes)),
-    })
+    const controller = new AbortController()
+    this.activeDownload = { client, controller }
+    let staged: Awaited<ReturnType<UpdateClient['stage']>>
+    try {
+      staged = await client.stage(available, {
+        onProgress: ({ downloadedBytes, totalBytes }) => {
+          if (!controller.signal.aborted)
+            this.setStatus(downloadingStatus(info, started, downloadedBytes, totalBytes))
+        },
+        signal: controller.signal,
+      })
+    }
+    finally {
+      if (this.activeDownload?.controller === controller)
+        this.activeDownload = undefined
+    }
+    if (staged.status === 'canceled' || controller.signal.aborted) {
+      if (client === this.client) {
+        this.canceledReleaseId = manifest.releaseId
+        this.offer = { available, kind: 'bundle' }
+        this.setStatus({ status: 'available', update: info })
+      }
+      else {
+        this.setStatus({ status: 'idle' })
+      }
+
+      return
+    }
     if (staged.status === 'failed') {
       this.setStatus({ error: { code: 'download-failed', message: `${staged.path}: ${staged.detail}` }, retryAt: staged.retryAt.toISOString(), status: 'download-failed', update: info })
 
@@ -725,9 +797,23 @@ class Launcher implements Runtime {
    * An electron-updater file is checked after the download. A Sparkle appcast is checked before Sparkle reads it, and
    * the version that Sparkle prepared is checked after.
    */
-  private async stageInstaller(available: Extract<InstallerCheckResult, { status: 'available' }>, installer: Installer): Promise<void> {
+  private async stageInstaller(client: UpdateClient, available: Extract<InstallerCheckResult, { status: 'available' }>, installer: Installer): Promise<void> {
     const { artifact, manifest: { releaseId, version } } = available
     const info = installerInfo(available)
+    const controller = new AbortController()
+    this.activeDownload = { client, controller }
+    let appcast: LoopbackFile | undefined
+    const cancel = () => {
+      appcast?.close()
+      if (client === this.client) {
+        this.canceledReleaseId = releaseId
+        this.offer = { available, kind: 'installer' }
+        this.setStatus({ status: 'available', update: info })
+      }
+      else {
+        this.setStatus({ status: 'idle' })
+      }
+    }
     const fail = (error: UpdateError) => {
       const count = (this.installerFailures.get(releaseId)?.count ?? 0) + 1
       const retryAt = Date.now() + Math.min(INSTALLER_FAILURE_DELAY_MS * 2 ** (count - 1), MAX_INSTALLER_FAILURE_DELAY_MS)
@@ -736,29 +822,52 @@ class Launcher implements Runtime {
       this.setStatus(status)
     }
     const started = Date.now()
-    const onProgress = (progress: InstallerProgress) => this.setStatus(progress.phase === 'prepare'
-      ? { percent: progress.percent, status: 'preparing', update: info }
-      : downloadingStatus(info, started, progress.transferredBytes, progress.totalBytes))
+    const onProgress = (progress: InstallerProgress) => {
+      if (controller.signal.aborted)
+        return
 
-    let appcast: LoopbackFile | undefined
+      this.setStatus(progress.phase === 'prepare'
+        ? { percent: progress.percent, status: 'preparing', update: info }
+        : downloadingStatus(info, started, progress.transferredBytes, progress.totalBytes))
+    }
+
     try {
       if (installer.format === 'electron-updater') {
         if (artifact.format !== 'electron-updater')
           throw new Error(`The installer takes electron-updater files, and the release offers ${artifact.format}.`)
 
         const location = await this.locate({ kind: 'installer-feed', platform: artifact.platform, releaseId: available.manifest.releaseId })
+        if (controller.signal.aborted)
+          return cancel()
+
         const updaterFeedUrl = typeof location === 'string' ? location : location.url
-        const file = await installer.download({ sha512: artifact.sha512, size: artifact.size, updaterFeedUrl, url: artifact.url, version }, onProgress)
-        if (await sha512Of(file) !== artifact.sha512)
+        const file = await installer.download({ sha512: artifact.sha512, size: artifact.size, updaterFeedUrl, url: artifact.url, version }, onProgress, controller.signal)
+        if (controller.signal.aborted)
+          return cancel()
+
+        const hash = await sha512Of(file)
+        if (controller.signal.aborted)
+          return cancel()
+        if (hash !== artifact.sha512)
           return fail({ code: 'installer-mismatch', message: `${file} does not match the sha512 of the signed installer manifest.` })
       }
       else {
-        const bytes = await fetchChecked(this.options.fetch ?? ((url, init) => fetch(url, { ...init, cache: 'no-store' })), artifact.url, artifact.sha512)
+        const bytes = await fetchChecked(this.options.fetch ?? ((url, init) => fetch(url, { ...init, cache: 'no-store' })), artifact.url, artifact.sha512, controller.signal)
+        if (controller.signal.aborted)
+          return cancel()
         if (!bytes)
           return fail({ code: 'installer-mismatch', message: `The appcast at ${artifact.url} does not match the sha512 of the signed installer manifest.` })
 
         appcast = await serveOnLoopback(bytes)
-        const prepared = await installer.prepare({ url: appcast.url, version }, onProgress)
+        if (controller.signal.aborted)
+          return cancel()
+
+        const prepared = await installer.prepare({ url: appcast.url, version }, onProgress, controller.signal)
+        if (controller.signal.aborted) {
+          installer.discard()
+
+          return cancel()
+        }
         if (prepared.version !== version) {
           installer.discard()
           appcast.close()
@@ -768,9 +877,16 @@ class Launcher implements Runtime {
       }
     }
     catch (error) {
+      if (controller.signal.aborted)
+        return cancel()
+
       appcast?.close()
 
       return fail({ code: 'download-failed', message: errorMessageFrom(error) ?? 'the installer download failed' })
+    }
+    finally {
+      if (this.activeDownload?.controller === controller)
+        this.activeDownload = undefined
     }
 
     this.installerFailures.delete(releaseId)
@@ -860,8 +976,8 @@ function downloadingStatus(update: UpdateInfo, started: number, downloadedBytes:
 }
 
 /** Downloads a small file, and returns its bytes when their SHA-512 is `sha512`. */
-async function fetchChecked(fetchFile: Fetch, url: string, sha512: string): Promise<Uint8Array | undefined> {
-  const response = await fetchFile(url)
+async function fetchChecked(fetchFile: Fetch, url: string, sha512: string, signal?: AbortSignal): Promise<Uint8Array | undefined> {
+  const response = await fetchFile(url, signal ? { signal } : undefined)
   if (!response.ok)
     throw new Error(`${url} returned HTTP ${response.status}.`)
 

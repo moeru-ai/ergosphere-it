@@ -31,16 +31,33 @@ export async function createSparkleInstaller(bridge?: SparkleBridge): Promise<Sp
     installOnQuit() {
       loaded.installUpdateOnQuit()
     },
-    async prepare(appcast, onProgress) {
+    async prepare(appcast, onProgress, signal) {
+      signal?.throwIfAborted()
       if (!loaded.init({ appcastUrl: appcast.url }))
         throw new Error('Sparkle did not start. Check SUPublicEDKey in Info.plist and the code signature of the app.')
       // Sparkle turns its scheduled checks on when it starts. Its own schedule would skip the channel, the rollout, and
       // the withdrawn list of the launcher.
       loaded.setAutomaticChecks(false)
 
+      let canceled = false
+      let onAbort: (() => void) | undefined
       try {
         return await new Promise<{ version: string }>((resolve, reject) => {
+          onAbort = () => {
+            canceled = true
+            // Sparkle has no cancel call, so discard the downloaded archive if it still finishes in the background.
+            listener = (event) => {
+              if (event.type === 'update-downloaded')
+                loaded.discardDownloadedUpdate()
+            }
+            reject(signal!.reason ?? new DOMException('The download was canceled.', 'AbortError'))
+          }
+          signal?.addEventListener('abort', onAbort, { once: true })
+
           listener = (event) => {
+            if (signal?.aborted)
+              return
+
             switch (event.type) {
               case 'download-progress':
                 if (event.phase === 'apply')
@@ -60,7 +77,10 @@ export async function createSparkleInstaller(bridge?: SparkleBridge): Promise<Sp
         })
       }
       finally {
-        listener = undefined
+        if (onAbort)
+          signal?.removeEventListener('abort', onAbort)
+        if (!canceled)
+          listener = undefined
       }
     },
   }

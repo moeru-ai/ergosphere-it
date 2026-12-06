@@ -73,6 +73,33 @@ describe('createElectronUpdaterInstaller', () => {
     installer.install()
     expect(updater.quitAndInstall).toHaveBeenCalledOnce()
   })
+
+  it('cancels the electron-updater download when its abort signal fires', async () => {
+    const emitter = new EventEmitter()
+    let rejectDownload: ((error: Error) => void) | undefined
+    const cancel = vi.fn(() => rejectDownload?.(new Error('Cancelled')))
+    const updater = Object.assign(emitter, {
+      allowDowngrade: false,
+      autoDownload: true,
+      autoInstallOnAppQuit: true,
+      checkForUpdates: vi.fn(async () => ({ cancellationToken: { cancel }, isUpdateAvailable: true, updateInfo: { version: '0.14.0' } })),
+      downloadUpdate: vi.fn(async () => new Promise<string[]>((_resolve, reject) => {
+        rejectDownload = reject
+      })),
+      quitAndInstall: vi.fn(),
+      setFeedURL: vi.fn(),
+    })
+
+    const controller = new AbortController()
+    const installer = await createElectronUpdaterInstaller(updater as unknown as AppUpdater)
+    const downloading = installer.download(update, () => {}, controller.signal)
+    await vi.waitFor(() => expect(updater.downloadUpdate).toHaveBeenCalledOnce())
+    controller.abort()
+
+    await expect(downloading).rejects.toThrow()
+    expect(cancel).toHaveBeenCalledOnce()
+    expect(updater.listenerCount('download-progress')).toBe(0)
+  })
 })
 
 describe('installer release feeds', () => {

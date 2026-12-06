@@ -9,6 +9,8 @@ export interface DownloadFileOptions {
   onBytes?: (received: number) => void
   /** The file to write. When it has bytes from an earlier attempt, the download resumes after them. */
   path: string
+  /** Stops the download when the caller cancels it. Partial bytes stay on disk for a later resume. */
+  signal?: AbortSignal
   /** The expected size. A server that sends more bytes fails the download. */
   size: number
   url: string
@@ -34,6 +36,7 @@ export class DownloadError extends Error {
  * It does not check the hash. The caller checks the complete file.
  */
 export async function downloadFile(options: DownloadFileOptions): Promise<void> {
+  options.signal?.throwIfAborted()
   const { fs, path, size, url } = options
   let offset = await fs.fileSize(path) ?? 0
   if (offset > size) {
@@ -49,6 +52,7 @@ export async function downloadFile(options: DownloadFileOptions): Promise<void> 
   }
 
   const controller = new AbortController()
+  const signal = options.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal
   let timer: ReturnType<typeof setTimeout> | undefined
   const watch = () => {
     clearTimeout(timer)
@@ -57,7 +61,7 @@ export async function downloadFile(options: DownloadFileOptions): Promise<void> 
 
   try {
     watch()
-    const response = await options.fetch(url, { headers: offset > 0 ? { Range: `bytes=${offset}-` } : {}, signal: controller.signal })
+    const response = await options.fetch(url, { headers: offset > 0 ? { Range: `bytes=${offset}-` } : {}, signal })
     if (response.status === 416) {
       // The server has no bytes after the offset. The file on disk is not the object, so start again.
       await fs.remove(path)
@@ -78,6 +82,10 @@ export async function downloadFile(options: DownloadFileOptions): Promise<void> 
     options.onBytes?.(offset)
     const reader = response.body!.getReader()
     for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
+      if (options.signal?.aborted) {
+        await reader.cancel().catch(() => {})
+        options.signal.throwIfAborted()
+      }
       watch()
       offset += chunk.value.byteLength
       if (offset > size) {
@@ -88,10 +96,13 @@ export async function downloadFile(options: DownloadFileOptions): Promise<void> 
       await fs.appendFile(path, chunk.value)
       options.onBytes?.(offset)
     }
+    options.signal?.throwIfAborted()
     if (offset < size)
       throw new DownloadError(`GET ${url} ended after ${offset} of ${size} bytes`, true)
   }
   catch (error) {
+    // Caller cancellation stops the download without turning it into a retryable error.
+    options.signal?.throwIfAborted()
     if (error instanceof DownloadError)
       throw error
     // A stall aborts the request, and fetch rejects with the abort reason.

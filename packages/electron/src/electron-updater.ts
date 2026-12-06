@@ -1,5 +1,5 @@
 import type { InstallerPackageType } from '@ergosphere-it/protocol'
-import type { AppUpdater, ProgressInfo } from 'electron-updater'
+import type { AppUpdater, CancellationToken, ProgressInfo } from 'electron-updater'
 
 import type { ElectronUpdaterInstaller } from './installer'
 
@@ -32,26 +32,43 @@ export async function createElectronUpdaterInstaller(updater?: AppUpdater): Prom
     discard() {
       instance.autoInstallOnAppQuit = false
     },
-    async download(update, onProgress) {
+    async download(update, onProgress, signal) {
+      signal?.throwIfAborted()
       instance.autoInstallOnAppQuit = false
       instance.setFeedURL({ provider: 'generic', url: update.updaterFeedUrl })
 
-      const listener = (info: ProgressInfo) => onProgress({ phase: 'download', totalBytes: info.total, transferredBytes: info.transferred })
+      let cancellationToken: CancellationToken | undefined
+      const onAbort = () => cancellationToken?.cancel()
+      signal?.addEventListener('abort', onAbort, { once: true })
+
+      const listener = (info: ProgressInfo) => {
+        if (!signal?.aborted)
+          onProgress({ phase: 'download', totalBytes: info.total, transferredBytes: info.transferred })
+      }
       instance.on('download-progress', listener)
       try {
         const result = await instance.checkForUpdates()
+        signal?.throwIfAborted()
         if (!result?.isUpdateAvailable)
           throw new Error(`electron-updater finds no update at ${update.updaterFeedUrl}. The installer version must not be the version of this app.`)
         if (result.updateInfo.version !== update.version)
           throw new Error(`The feed at ${update.updaterFeedUrl} offers ${result.updateInfo.version}, and the installer manifest says ${update.version}.`)
 
-        const [file] = await instance.downloadUpdate(result.cancellationToken)
+        cancellationToken = result.cancellationToken
+        if (signal?.aborted) {
+          cancellationToken?.cancel()
+          signal.throwIfAborted()
+        }
+
+        const [file] = await instance.downloadUpdate(cancellationToken)
+        signal?.throwIfAborted()
         if (!file)
           throw new Error(`electron-updater downloaded no file from ${update.updaterFeedUrl}.`)
 
         return file
       }
       finally {
+        signal?.removeEventListener('abort', onAbort)
         instance.removeListener('download-progress', listener)
       }
     },

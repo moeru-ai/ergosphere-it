@@ -72,4 +72,29 @@ describe('createSparkleInstaller', () => {
 
     expect([bridge.installUpdateNow, bridge.installUpdateOnQuit, bridge.discardDownloadedUpdate].map(spy => spy.mock.calls.length)).toEqual([1, 1, 1])
   })
+
+  it('aborts prepare when its signal fires and discards a late downloaded update', async () => {
+    const handlers: Array<(event: SparkleBridgeEvent) => void> = []
+    const bridge = {
+      checkForUpdates: vi.fn(),
+      discardDownloadedUpdate: vi.fn(),
+      init: vi.fn(() => true),
+      installUpdateNow: vi.fn(),
+      installUpdateOnQuit: vi.fn(),
+      setAutomaticChecks: vi.fn(),
+      setEventHandler: vi.fn((next: ((event: SparkleBridgeEvent) => void) | null) => {
+        if (next)
+          handlers.push(next)
+      }),
+    } satisfies SparkleBridge
+
+    const controller = new AbortController()
+    const installer = (await createSparkleInstaller(bridge))!
+    const preparing = installer.prepare(appcast, () => {}, controller.signal)
+    controller.abort()
+
+    await expect(preparing).rejects.toThrow()
+    handlers.at(-1)?.({ type: 'update-downloaded', version: '1.1.0' })
+    expect(bridge.discardDownloadedUpdate).toHaveBeenCalledOnce()
+  })
 })

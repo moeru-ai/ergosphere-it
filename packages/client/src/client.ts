@@ -74,6 +74,8 @@ export type InstallerCheckResult
 
 export interface StageOptions {
   onProgress?: (progress: StageProgress) => void
+  /** Stops the download. Partial objects stay on disk so a later stage can resume them. */
+  signal?: AbortSignal
 }
 
 export interface StageProgress {
@@ -86,6 +88,7 @@ export interface StageProgress {
 export type StageResult
   = | { detail: string, path: string, retryAt: Date, status: 'failed' }
     | { downloadedBytes: number, releaseId: number, reusedBytes: number, status: 'staged' }
+    | { status: 'canceled' }
 
 export interface UpdateClientOptions {
   channel: string
@@ -377,9 +380,14 @@ export class UpdateClient {
 
   /** Downloads the missing objects of a checked bundle, builds its directory, and marks it as staged. */
   async stage(available: Extract<CheckResult, { status: 'available' }>, options: StageOptions = {}): Promise<StageResult> {
+    if (options.signal?.aborted)
+      return { status: 'canceled' }
+
     const { manifest, manifestBytes, signature } = available
     const { releaseId } = manifest
     const result = await this.stageObjects(manifest, options)
+    if (result.status === 'canceled' || options.signal?.aborted)
+      return { status: 'canceled' }
     if (result.status === 'failed') {
       const count = (this.failures.get(releaseId)?.count ?? 0) + 1
       const retryAt = this.now().getTime() + Math.min(FAILURE_DELAY_MS * 2 ** (count - 1), MAX_FAILURE_DELAY_MS)
@@ -393,8 +401,19 @@ export class UpdateClient {
     const building = this.path('bundles', `.building-${releaseId}`)
     await this.fs.remove(building)
     for (const component of manifest.components) {
-      for (const file of component.files)
+      for (const file of component.files) {
+        if (options.signal?.aborted) {
+          await this.fs.remove(building)
+
+          return { status: 'canceled' }
+        }
         await this.fs.copyFile(this.objects.pathOf(file.sha256), this.fs.join(building, ...file.path.split('/')))
+      }
+    }
+    if (options.signal?.aborted) {
+      await this.fs.remove(building)
+
+      return { status: 'canceled' }
     }
     await this.fs.remove(target)
     await this.fs.rename(building, target)
@@ -496,13 +515,19 @@ export class UpdateClient {
   }
 
   /** Downloads one object into the store. Returns why it failed, or `undefined` when the object is stored. */
-  private async downloadObject(releaseId: number, hash: string, size: number, onBytes: (received: number) => void): Promise<string | undefined> {
+  private async downloadObject(releaseId: number, hash: string, size: number, onBytes: (received: number) => void, signal?: AbortSignal): Promise<string | undefined> {
+    if (signal?.aborted)
+      return undefined
+
     const part = this.objects.partPath(hash)
     let url: string
     try {
       url = await locateFile(this.locate, { kind: 'object', releaseId, sha256: hash, size })
     }
     catch (error) {
+      if (signal?.aborted)
+        return undefined
+
       return `the locator found no URL: ${errorMessageFrom(error) ?? 'unknown error'}`
     }
     const download = withRetry(async () => downloadFile({
@@ -511,12 +536,13 @@ export class UpdateClient {
       idleTimeoutMs: this.idleTimeoutMs,
       onBytes,
       path: part,
+      signal,
       size,
       url,
     }), {
       onError: (error) => {
-        // withRetry retries every error. Stop early for errors that another attempt cannot fix.
-        if (error instanceof DownloadError && !error.retryable)
+        // withRetry retries every error. Stop early for cancellation or errors that another attempt cannot fix.
+        if (signal?.aborted || (error instanceof DownloadError && !error.retryable))
           throw error
       },
       retry: this.retries,
@@ -526,12 +552,19 @@ export class UpdateClient {
 
     // A resumed file can hold bad bytes from an earlier attempt, so a mismatch gets one more download from the start.
     for (let attempt = 0; attempt < 2; attempt++) {
+      if (signal?.aborted)
+        return undefined
       try {
         await download()
       }
       catch (error) {
+        if (signal?.aborted)
+          return undefined
+
         return errorMessageFrom(error) ?? 'download failed'
       }
+      if (signal?.aborted)
+        return undefined
       if (await this.objects.adopt(hash, size, part))
         return undefined
     }
@@ -802,7 +835,7 @@ export class UpdateClient {
    * Downloads run in parallel, resume after a failure, and retry network errors with backoff. A file whose hash does
    * not match is downloaded once more from the start before the stage fails.
    */
-  private async stageObjects(manifest: BundleManifest, options: StageOptions): Promise<{ detail: string, path: string, status: 'failed' } | { downloadedBytes: number, reusedBytes: number, status: 'stored' }> {
+  private async stageObjects(manifest: BundleManifest, options: StageOptions): Promise<{ detail: string, path: string, status: 'failed' } | { downloadedBytes: number, reusedBytes: number, status: 'stored' } | { status: 'canceled' }> {
     const sources = await this.localSources()
     const missing = new Map<string, { path: string, size: number }>()
     let reusedBytes = 0
@@ -810,6 +843,8 @@ export class UpdateClient {
     // Phase 1: take every object that is already on disk, and list the objects to download.
     for (const component of manifest.components) {
       for (const file of component.files) {
+        if (options.signal?.aborted)
+          return { status: 'canceled' }
         if (missing.has(file.sha256))
           continue
         if (await this.objects.hasValid(file.sha256, file.size)) {
@@ -827,10 +862,16 @@ export class UpdateClient {
       }
     }
 
+    if (options.signal?.aborted)
+      return { status: 'canceled' }
+
     // Phase 2: download the missing objects, a few at a time, and report progress against their total size.
     const totalBytes = sumBy([...missing.values()], object => object.size)
     const received = new Map<string, number>()
-    const report = () => options.onProgress?.({ downloadedBytes: sumBy([...received.values()], bytes => bytes), totalBytes })
+    const report = () => {
+      if (!options.signal?.aborted)
+        options.onProgress?.({ downloadedBytes: sumBy([...received.values()], bytes => bytes), totalBytes })
+    }
     report()
 
     // The first failed download stops the start of new downloads. A download that fails reports a problem, and one
@@ -838,26 +879,44 @@ export class UpdateClient {
     let failure: undefined | { detail: string, path: string, status: 'failed' }
     let thrown: undefined | { error: unknown }
     const downloads = newQueue(this.concurrency)
-    for (const [hash, object] of missing) {
-      downloads.add(async () => {
-        const problem = await this.downloadObject(manifest.releaseId, hash, object.size, (bytes) => {
-          received.set(hash, bytes)
-          report()
-        })
-        if (problem && !failure) {
-          failure = { detail: problem, path: object.path, status: 'failed' }
-          downloads.clear()
-        }
-      }).catch((error: unknown) => {
-        // clear() rejects the downloads that did not start. Keep the first error of a download that ran.
-        if (failure || thrown)
-          return
+    const onAbort = () => downloads.clear()
+    options.signal?.addEventListener('abort', onAbort, { once: true })
+    try {
+      for (const [hash, object] of missing) {
+        if (options.signal?.aborted)
+          break
+        downloads.add(async () => {
+          if (options.signal?.aborted)
+            return
 
-        thrown = { error }
-        downloads.clear()
-      })
+          const problem = await this.downloadObject(manifest.releaseId, hash, object.size, (bytes) => {
+            if (options.signal?.aborted)
+              return
+            received.set(hash, bytes)
+            report()
+          }, options.signal)
+          if (options.signal?.aborted)
+            return
+          if (problem && !failure) {
+            failure = { detail: problem, path: object.path, status: 'failed' }
+            downloads.clear()
+          }
+        }).catch((error: unknown) => {
+          // clear() rejects the downloads that did not start. Keep the first error of a download that ran.
+          if (options.signal?.aborted || failure || thrown)
+            return
+
+          thrown = { error }
+          downloads.clear()
+        })
+      }
+      await downloads.done()
     }
-    await downloads.done()
+    finally {
+      options.signal?.removeEventListener('abort', onAbort)
+    }
+    if (options.signal?.aborted)
+      return { status: 'canceled' }
     if (thrown)
       throw thrown.error
     if (failure)
